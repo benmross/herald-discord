@@ -34,6 +34,29 @@ Messages arrive only while that client is running and online. In very large
 servers Discord may not deliver every channel to a client that is not looking
 at it.
 
+## Running the client without a desktop
+
+The client does not need a desktop session or a VM. On a Linux machine with
+`xvfb-run`, a user unit keeps it running on an invisible display (enable
+lingering so it runs while you are logged out):
+
+```ini
+[Service]
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" %h/opt/vesktop/vesktop --disable-gpu
+Restart=always
+RestartSec=30
+Nice=10
+CPUQuota=100%
+MemoryHigh=1400M
+MemoryMax=2G
+
+[Install]
+WantedBy=default.target
+```
+
+It settles around 500 MB. Current Vencord needs Node 22 or newer to build. To
+see the client, `DISPLAY=:99 import -window root shot.png` (ImageMagick).
+
 ## Selected club announcements
 
 `discord.watch_channels` explicitly selects channel IDs and their guild IDs,
