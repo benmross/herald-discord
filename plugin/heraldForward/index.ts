@@ -1,6 +1,6 @@
 import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
-import { ChannelStore, GuildStore, UserStore } from "@webpack/common";
+import { ChannelStore, GuildStore, RestAPI, UserStore } from "@webpack/common";
 
 const Native = VencordNative.pluginHelpers.HeraldForward as PluginNative<typeof import("./native")>;
 
@@ -14,9 +14,13 @@ const FLUSH_MS = 2000;
 let queue: any[] = [];
 let timer: ReturnType<typeof setTimeout> | null = null;
 let inventoryTimer: ReturnType<typeof setTimeout> | null = null;
+let readsTimer: ReturnType<typeof setTimeout> | null = null;
+let reading = false;
 
-// Inspect only stores the client already loaded. Never request guilds, channels,
-// history, members or subscriptions from Discord, and never mark messages read.
+// Inventory inspects only stores the client already loaded. The one thing that
+// asks Discord for anything is readHistory below, and only when Herald has
+// queued a read (`herald discord read`): it never marks messages read, joins,
+// subscribes or sends.
 function inventory() {
     const guilds = Object.values(GuildStore.getGuilds()).map(g => ({ id: g.id, name: g.name }));
     const channels = guilds.flatMap(g =>
@@ -87,17 +91,105 @@ async function flush() {
     }
 }
 
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const readsUrl = () => settings.store.url.replace(/\/ingest\/?$/, "/reads");
+
+// Page backward through one channel the user can already see, the way the
+// client does when someone scrolls up: 100 messages a page, a pause of three to
+// seven seconds between pages, stopping at the requested date or page limit.
+async function readHistory(job: any) {
+    const channel: any = ChannelStore.getChannel(job.channel_id);
+    if (!channel) return { error: "channel not visible to this client" };
+    const since = Date.parse(job.since);
+    let before: string | undefined;
+    let count = 0;
+    let oldest: string | undefined;
+    for (let page = 0; page < (job.max_pages ?? 20); page++) {
+        const res: any = await RestAPI.get({
+            url: `/channels/${job.channel_id}/messages`,
+            query: { limit: 100, ...(before ? { before } : {}) },
+            retries: 2,
+        });
+        const batch: any[] = res?.body ?? [];
+        if (!batch.length) break;
+        for (const m of batch) {
+            enqueue(toEvent("create", { ...m, channel_id: job.channel_id }, channel.guild_id));
+            count++;
+        }
+        const last = batch[batch.length - 1];
+        before = last.id;
+        oldest = last.timestamp;
+        if (Date.parse(last.timestamp) < since || batch.length < 100) break;
+        await sleep(3000 + Math.random() * 4000);
+    }
+    return { count, oldest };
+}
+
+// "dms": every direct or group conversation whose last message is after `since`.
+function recentDms(since: number): string[] {
+    const store: any = ChannelStore;
+    const chans: any[] = store.getSortedPrivateChannels?.() ?? [];
+    const when = (id?: string) => id ? Number((BigInt(id) >> 22n) + 1420070400000n) : 0;
+    return chans.filter(c => when(c.lastMessageId) >= since).slice(0, 25).map(c => c.id);
+}
+
+async function runJob(job: any) {
+    if (job.channel_id !== "dms") return readHistory(job);
+    let count = 0;
+    let oldest: string | undefined;
+    for (const id of recentDms(Date.parse(job.since))) {
+        const r: any = await readHistory({ ...job, channel_id: id });
+        count += r.count ?? 0;
+        if (r.oldest && (!oldest || r.oldest < oldest)) oldest = r.oldest;
+        await sleep(3000 + Math.random() * 4000);
+    }
+    return { count, oldest };
+}
+
+async function checkReads() {
+    readsTimer = null;
+    try {
+        if (!reading && settings.store.url && settings.store.token) {
+            const res = await Native.get(readsUrl(), settings.store.token);
+            const jobs = res.status === 200 ? JSON.parse(res.body ?? "{}").reads ?? [] : [];
+            for (const job of jobs) {
+                reading = true;
+                let result: any;
+                try {
+                    result = await runJob(job);
+                } catch (e) {
+                    result = { error: String(e).slice(0, 300) };
+                }
+                await flush();
+                await Native.post(`${readsUrl()}/${job.id}/done`, settings.store.token, JSON.stringify(result));
+                reading = false;
+            }
+        }
+    } finally {
+        reading = false;
+        readsTimer = setTimeout(checkReads, 50000 + Math.random() * 20000);
+    }
+}
+
+function start() {
+    queueInventory();
+    readsTimer = setTimeout(checkReads, 30000);
+}
+
 export default definePlugin({
     name: "HeraldForward",
-    description: "Forwards every message this client receives to a Herald server.",
+    description: "Forwards every message this client receives to a Herald server, and reads channel history Herald asks for.",
     authors: [{ name: "Herald", id: 0n }],
     settings,
-    start: queueInventory,
+    start,
     stop() {
         if (inventoryTimer) clearTimeout(inventoryTimer);
         inventoryTimer = null;
         if (timer) clearTimeout(timer);
         timer = null;
+        if (readsTimer) clearTimeout(readsTimer);
+        readsTimer = null;
     },
     flux: {
         GUILD_CREATE: queueInventory,

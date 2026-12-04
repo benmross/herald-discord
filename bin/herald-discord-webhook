@@ -30,6 +30,7 @@ if _root:
 from herald import config, db  # noqa: E402
 import discord_ingest  # noqa: E402
 import discord_latency  # noqa: E402
+import discord_reads  # noqa: E402
 
 PORT = 8791
 MAX_BODY = 2_000_000
@@ -49,12 +50,33 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def do_POST(self):  # noqa: N802
-        if self.path != "/ingest":
-            return self._reply(404, {"error": "not found"})
+    def _authorized(self) -> bool:
         expected = config.secret("discord.webhook_token")
         given = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
-        if not expected or not hmac.compare_digest(given, expected):
+        return bool(expected) and hmac.compare_digest(given, expected)
+
+    def do_GET(self):  # noqa: N802
+        # The plugin asks what Herald wants read (lib/discord_reads.py).
+        if self.path != "/reads":
+            return self._reply(404, {"error": "not found"})
+        if not self._authorized():
+            return self._reply(401, {"error": "bad token"})
+        self._reply(200, {"reads": discord_reads.pending()})
+
+    def do_POST(self):  # noqa: N802
+        if self.path.startswith("/reads/") and self.path.endswith("/done"):
+            if not self._authorized():
+                return self._reply(401, {"error": "bad token"})
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                result = json.loads(self.rfile.read(min(length, 10000)) or b"{}")
+            except (ValueError, json.JSONDecodeError):
+                return self._reply(400, {"error": "bad json"})
+            ok = discord_reads.finish(self.path.split("/")[2], result)
+            return self._reply(200 if ok else 404, {"ok": ok})
+        if self.path != "/ingest":
+            return self._reply(404, {"error": "not found"})
+        if not self._authorized():
             return self._reply(401, {"error": "bad token"})
         try:
             length = int(self.headers.get("Content-Length", "0"))

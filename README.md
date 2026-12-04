@@ -57,6 +57,19 @@ WantedBy=default.target
 It settles around 500 MB. Current Vencord needs Node 22 or newer to build. To
 see the client, `DISPLAY=:99 import -window root shot.png` (ImageMagick).
 
+## Reading history on request
+
+`herald discord read <channel...> --since YYYY-MM-DD` (or `--watched`, or `--dms`)
+queues a read. The plugin asks the webhook for work about once a minute, then
+pages backward through one channel at a time with the client's own session
+(the request the client makes when someone scrolls up), 100 messages a page
+with a pause of three to seven seconds, stopping at the date or `--pages`.
+Messages go through the normal ingest path, which de-duplicates by id.
+`herald discord reads` shows progress.
+
+This asks Discord for data, which passive forwarding never did. Discord's terms
+prohibit automating a user account, so keep reads small, paced and on demand.
+
 ## Selected club announcements
 
 `discord.watch_channels` explicitly selects channel IDs and their guild IDs,

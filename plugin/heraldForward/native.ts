@@ -14,3 +14,12 @@ export async function post(_: IpcMainInvokeEvent, url: string, token: string, bo
         return { status: 0, error: String(e) };
     }
 }
+
+export async function get(_: IpcMainInvokeEvent, url: string, token: string) {
+    try {
+        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+        return { status: res.status, body: await res.text() };
+    } catch (e) {
+        return { status: 0, body: "", error: String(e) };
+    }
+}

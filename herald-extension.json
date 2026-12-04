@@ -55,5 +55,8 @@
     "Build Vencord with plugin/heraldForward as a user plugin and point Vesktop at it (README.md, Installing the plugin).",
     "In the plugin's settings, set the URL to this machine's webhook address and the token to the one you stored.",
     "herald ext enable discord, then herald services install and herald services enable."
-  ]
+  ],
+  "commands": {
+    "discord": "discord_reads:main"
+  }
 }
