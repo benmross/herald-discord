@@ -359,6 +359,9 @@ def main():
             log("waiting for discord.bot_token and discord.bot.guilds")
             waiting = True
         time.sleep(60)
+        # config caches both files; a token stored meanwhile is otherwise never seen.
+        config._secrets = None
+        config.reload()
     token = config.secret("discord.bot_token")
     try:
         HeraldBot().run(token)
