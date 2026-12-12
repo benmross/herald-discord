@@ -53,7 +53,20 @@ def ingest(con, events: list[dict]) -> int:
             "AND external_id=?", (NAME, ext)).fetchone()
         prior = json.loads(old["data"]) if old and old["data"] else {}
         ts = ev.get("ts") or (old["ts"] if old else None)
-        title = _title(ev) if ev.get("author") else (old["title"] if old else _title(ev))
+        # The bot knows server nicknames and the client does not; a later
+        # client event must not replace a nickname with a username.
+        author = {**(prior.get("author") or {}), **(ev.get("author") or {})} or None
+        if author and author.get("nick"):
+            author["name"] = author["nick"]
+        had_author = bool(ev.get("author"))
+        ev = {**ev, "author": author,
+              "guild": ev.get("guild") or prior.get("guild"),
+              "channel": ev.get("channel") or prior.get("channel"),
+              "dm": ev.get("dm", prior.get("dm"))}
+        title = _title(ev) if had_author or (author and author.get("nick")) \
+            else (old["title"] if old else _title(ev))
+        seen = set(prior.get("seen_by") or [])
+        seen.add(ev.get("via") or "client")
         data = {**prior,
                 "guild_id": ev.get("guild_id") or prior.get("guild_id"),
                 "guild": ev.get("guild") or prior.get("guild"),
@@ -65,7 +78,11 @@ def ingest(con, events: list[dict]) -> int:
                 "attachment_urls": ev.get("attachment_urls") or prior.get("attachment_urls"),
                 "reply_to": ev.get("reply_to") or prior.get("reply_to"),
                 "embeds": ev.get("embeds", prior.get("embeds", [])),
-                "edited": kind == "update" or prior.get("edited", False)}
+                "edited": kind == "update" or prior.get("edited", False),
+                "seen_by": sorted(seen)}
+        for key in ("thread", "edited_at", "message_type"):
+            if ev.get(key) is not None:
+                data[key] = ev[key]
         db.put_fact(con, NAME, "message", external_id=ext, ts=ts, title=title,
                     body=ev["content"], data=data)
         discord_latency.record(con, ext, ts, data, already_known=old is not None, event_type=kind)

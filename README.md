@@ -123,3 +123,30 @@ Zero measured delays cannot prove that no messages were permanently missed:
 there is no independent census of what the client never received. This measures
 arrival in the ledger, separately from scheduled AI and calendar processing.
 It changes no Discord notification, subscription or channel-loading behavior.
+
+## Read-only bot
+
+A server can add Herald as a bot instead of relying on your client. The bot
+uses Discord's official API: it receives every message, thread and forum post
+in channels it can view, with edits and deletes, records server nicknames
+beside usernames, saves attachments before their links expire (under
+`raw/discord-attachments/`), stores scheduled events, and after any outage
+pages each channel forward from the last message it stored. It never posts,
+reacts, joins threads or changes anything; the invite asks only for View
+Channels and Read Message History. It records only the servers in
+`discord.bot.guilds` and ignores any other server it is added to. Your client
+keeps covering DMs and every other server; both feeds land in the same rows.
+
+1. discord.com/developers/applications, New Application. On the Bot page, turn
+   on Message Content Intent and reset the token.
+2. `herald secret request discord.bot_token --why 'Discord bot token'` and
+   paste it there, never in chat.
+3. `herald config set discord.bot '{"guilds": ["<server id>"]}'`.
+4. Send a server admin the invite link (permissions 66560 = View Channels +
+   Read Message History):
+   `https://discord.com/oauth2/authorize?client_id=<application id>&scope=bot&permissions=66560`.
+   For private channels, the admin adds the bot's role to them.
+5. `herald services install && systemctl --user enable --now herald-discord-bot`.
+
+Health shows as the `discord_bot` collector. `herald discord read` on a channel
+in a bot server is carried out by the bot rather than the client.

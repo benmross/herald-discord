@@ -64,19 +64,29 @@ def add(channel_id: str, since: str, label: str, max_pages: int = 20) -> dict:
                 q.save()
                 return r
         job = {"id": secrets.token_hex(4), "channel_id": channel_id, "label": label,
-               "since": since, "max_pages": max_pages, "status": "queued", "queued": _now()}
+               "since": since, "max_pages": max_pages, "status": "queued", "queued": _now(),
+               "via": "bot" if _bot_channel(channel_id) else "client"}
         q.rows.append(job)
         q.save()
         return job
 
 
-def pending() -> list[dict]:
-    """What the plugin should read next: queued jobs, plus any stuck reading for 30 minutes."""
+def _bot_channel(channel_id: str) -> bool:
+    """A channel in a server the bot records is read through the bot's official API."""
+    import discord_bot
+    hit = [c for c in _inventory() if c["id"] == channel_id]
+    return bool(hit) and discord_bot.covers(hit[0].get("guild_id"))
+
+
+def pending(via: str = "client") -> list[dict]:
+    """What the plugin (or the bot) should read next: queued jobs, plus any stuck reading for 30 minutes."""
     cutoff = dt.datetime.now().astimezone() - dt.timedelta(minutes=30)
     with _Locked() as q:
         out = []
         for r in q.rows:
             stale = r["status"] == "reading" and dt.datetime.fromisoformat(r["started"]) < cutoff
+            if r.get("via", "client") != via:
+                continue
             if r["status"] == "queued" or stale:
                 r["status"], r["started"] = "reading", _now()
                 out.append(r)
@@ -98,14 +108,18 @@ def finish(job_id: str, result: dict) -> bool:
 
 
 def _inventory() -> list[dict]:
+    # The client's inventory (external_id 'client') covers its servers; each bot
+    # server has its own row ('bot:<guild>'), which wins for that server.
     with db.session() as c:
-        row = c.execute("SELECT data FROM facts WHERE source='discord' AND kind='inventory' "
-                        "ORDER BY ingested_at DESC LIMIT 1").fetchone()
-    if not row:
-        return []
-    data = json.loads(row["data"] or "{}")
-    guilds = {g["id"]: g["name"] for g in data.get("guilds", [])}
-    return [{**c, "guild": guilds.get(c.get("guild_id"), "")} for c in data.get("channels", [])]
+        rows = c.execute("SELECT external_id, data FROM facts WHERE source='discord' "
+                         "AND kind='inventory'").fetchall()
+    out: dict[str, dict] = {}
+    for row in sorted(rows, key=lambda r: r["external_id"] != "client"):
+        data = json.loads(row["data"] or "{}")
+        guilds = {g["id"]: g["name"] for g in data.get("guilds", [])}
+        for ch in data.get("channels", []):
+            out[ch["id"]] = {**ch, "guild": guilds.get(ch.get("guild_id"), "")}
+    return list(out.values())
 
 
 def resolve(name: str) -> list[dict]:
@@ -166,6 +180,7 @@ def main(argv: list[str]) -> int:
     for c in targets:
         job = add(c["id"], since, f"{c.get('guild', '?')}/#{c.get('name', c['id'])}", args.pages)
         print(f"queued {job['label']} back to {args.since} ({job['id']})")
-    print("The client reads one channel at a time, a page every few seconds; "
+    print("Channels in servers the bot records are read by the bot; others by the client, "
+          "one channel at a time, a page every few seconds; "
           "`herald discord reads` shows progress.")
     return 0

@@ -1,0 +1,328 @@
+#!/usr/bin/env python
+"""Read-only Discord bot: records every message in the servers that invited Herald.
+
+See lib/discord_bot.py for what it does and does not do. Run as the user unit
+herald-discord-bot.service once `discord.bot_token` is stored and
+`discord.bot.guilds` lists the servers to record.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import os
+import pathlib
+import shutil
+import sys
+
+_EXT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_EXT / "lib"))
+_root = os.environ.get("HERALD_ROOT")
+if not _root and (_herald := shutil.which("herald")):
+    _root = str(pathlib.Path(_herald).resolve().parents[1])
+if _root:
+    sys.path.insert(0, str(pathlib.Path(_root) / "lib"))
+
+import discord  # noqa: E402
+
+from herald import config, db  # noqa: E402
+import discord_bot as B  # noqa: E402
+import discord_ingest  # noqa: E402
+import discord_reads  # noqa: E402
+
+HEARTBEAT_S = 600
+THREAD_SWEEP_S = 1800
+READS_POLL_S = 60
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+class HeraldBot(discord.Client):
+    def __init__(self):
+        intents = discord.Intents.none()
+        intents.guilds = True
+        intents.guild_messages = True
+        intents.message_content = True
+        intents.guild_scheduled_events = True
+        super().__init__(intents=intents, max_messages=None, chunk_guilds_at_startup=False)
+        with db.session() as con:
+            self.cur = B.cursors(con)
+        self.catchup_lock = asyncio.Lock()
+        self.errors: list[str] = []
+        self.tasks_started = False
+
+    # ---- storing --------------------------------------------------------
+
+    def store(self, events: list[dict], messages=()) -> None:
+        con = db.connect()
+        try:
+            discord_ingest.ingest(con, events)
+            moved = False
+            for ev in events:
+                if ev["type"] == "create":
+                    moved |= B.advance(self.cur, ev["channel_id"], ev["id"])
+            if moved:
+                B.mark(con, self.cur)
+        finally:
+            con.close()
+        if B.settings()["attachments"]:
+            for m in messages:
+                if m.attachments:
+                    asyncio.create_task(self.archive(m))
+
+    async def archive(self, m) -> None:
+        limit = B.settings()["attachments_max_mb"] * 1024 * 1024
+        files = []
+        for i, a in enumerate(m.attachments):
+            path = B.attachment_path(m.channel.id, m.id, i, a.filename)
+            try:
+                if not path.exists():
+                    if a.size > limit:
+                        continue
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = path.with_name(path.name + ".part")
+                    await a.save(tmp)
+                    tmp.replace(path)
+                files.append(str(path))
+            except (discord.HTTPException, OSError) as e:
+                log(f"attachment {m.channel.id}/{m.id}/{a.filename}: {e}")
+        if files:
+            with db.session() as con:
+                B.record_files(con, str(m.channel.id), str(m.id), files)
+
+    # ---- catching up ----------------------------------------------------
+
+    def readable(self, guild, channel) -> bool:
+        p = channel.permissions_for(guild.me)
+        return p.view_channel and p.read_message_history
+
+    async def page(self, channel, after) -> int:
+        n, batch, msgs = 0, [], []
+        async for m in channel.history(limit=None, after=after, oldest_first=True):
+            batch.append(B.event("create", m))
+            msgs.append(m)
+            if len(batch) >= 100:
+                self.store(batch, msgs)
+                n += len(batch)
+                batch, msgs = [], []
+        if batch:
+            self.store(batch, msgs)
+            n += len(batch)
+        return n
+
+    def start_point(self, channel_id):
+        if (c := self.cur.get(str(channel_id))):
+            return discord.Object(id=int(c))
+        days = B.settings()["backfill_days"]
+        return dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
+
+    async def threads(self, guild):
+        """Active threads, plus threads archived inside the backfill window."""
+        seen = {}
+        try:
+            for t in await guild.active_threads():
+                seen[t.id] = t
+        except discord.HTTPException as e:
+            self.errors.append(f"{guild.name} active threads: {e}")
+        since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=B.settings()["backfill_days"])
+        for ch in list(guild.text_channels) + list(guild.forums):
+            if not self.readable(guild, ch):
+                continue
+            try:
+                async for t in ch.archived_threads(limit=None):
+                    if t.archive_timestamp and t.archive_timestamp < since:
+                        break
+                    seen.setdefault(t.id, t)
+            except discord.HTTPException as e:
+                self.errors.append(f"{guild.name} #{ch.name} archived threads: {e}")
+        return list(seen.values())
+
+    async def catch_up(self, guild, threads_only=False) -> None:
+        channels = [] if threads_only else [
+            c for c in guild.channels
+            if isinstance(c, (discord.TextChannel, discord.VoiceChannel, discord.StageChannel))]
+        threads = await self.threads(guild)
+        total = 0
+        for ch in channels + threads:
+            if not self.readable(guild, ch):
+                continue
+            after = self.start_point(ch.id)
+            if threads_only and isinstance(after, dt.datetime):
+                # A thread first seen in a sweep: read it whole.
+                after = None
+            try:
+                total += await self.page(ch, after)
+            except discord.Forbidden:
+                continue
+            except discord.HTTPException as e:
+                self.errors.append(f"{guild.name} #{ch.name}: {e}")
+        if total:
+            log(f"{guild.name}: caught up {total} messages ({'threads' if threads_only else 'all'})")
+
+    def inventory(self, guild) -> None:
+        chans = [{"id": str(c.id), "name": c.name, "guild_id": str(guild.id), "type": c.type.value,
+                  "parent_id": str(c.category_id) if c.category_id else None,
+                  "readable": self.readable(guild, c)}
+                 for c in guild.channels if not isinstance(c, discord.CategoryChannel)]
+        with db.session() as con:
+            B.inventory_fact(con, guild, chans)
+
+    async def events(self, guild) -> None:
+        try:
+            for e in await guild.fetch_scheduled_events():
+                self.scheduled(e)
+        except discord.HTTPException as e:
+            self.errors.append(f"{guild.name} scheduled events: {e}")
+
+    def scheduled(self, e, deleted=False) -> None:
+        if not B.covers(e.guild_id):
+            return
+        loc = e.location or (e.channel.name if getattr(e, "channel", None) else None)
+        with db.session() as con:
+            db.put_fact(con, "discord", "scheduled_event", external_id=f"{e.guild_id}:{e.id}",
+                        ts=e.start_time.isoformat(), title=e.name, body=e.description or "",
+                        data={"guild_id": str(e.guild_id), "guild": e.guild.name if e.guild else None,
+                              "end": e.end_time.isoformat() if e.end_time else None,
+                              "location": loc, "status": "deleted" if deleted else e.status.name,
+                              "url": e.url, "via": "bot"})
+            con.commit()
+
+    async def sync(self, threads_only=False) -> None:
+        async with self.catchup_lock:
+            self.errors = []
+            for guild in self.guilds:
+                if not B.covers(guild.id):
+                    continue
+                if not threads_only:
+                    self.inventory(guild)
+                    await self.events(guild)
+                await self.catch_up(guild, threads_only)
+            self.heartbeat()
+
+    def heartbeat(self) -> None:
+        covered = [g for g in self.guilds if B.covers(g.id)]
+        missing = set(B.settings()["guilds"]) - {str(g.id) for g in covered}
+        cov = {"guilds": {str(g.id): g.name for g in covered},
+               "not_joined": sorted(missing), "channels": len(self.cur)}
+        partial = bool(self.errors or missing)
+        why = "; ".join(self.errors[:5] + [f"not in guild {g}" for g in sorted(missing)]) or None
+        with db.session() as con:
+            B.mark(con, self.cur, True, partial=partial, error=why, coverage=cov)
+
+    # ---- background loops -----------------------------------------------
+
+    async def loop_heartbeat(self):
+        while True:
+            await asyncio.sleep(HEARTBEAT_S)
+            if self.is_ready():
+                self.heartbeat()
+
+    async def loop_threads(self):
+        while True:
+            await asyncio.sleep(THREAD_SWEEP_S)
+            if self.is_ready():
+                await self.sync(threads_only=True)
+
+    async def loop_reads(self):
+        while True:
+            await asyncio.sleep(READS_POLL_S)
+            for job in discord_reads.pending(via="bot"):
+                await self.read_job(job)
+
+    async def read_job(self, job) -> None:
+        ch = self.get_channel(int(job["channel_id"]))
+        if ch is None:
+            try:
+                ch = await self.fetch_channel(int(job["channel_id"]))
+            except discord.HTTPException as e:
+                discord_reads.finish(job["id"], {"error": f"bot cannot see channel: {e}"})
+                return
+        since = dt.datetime.fromisoformat(job["since"])
+        count, oldest, batch, msgs = 0, None, [], []
+        try:
+            async for m in ch.history(limit=job.get("max_pages", 20) * 100, after=since,
+                                      oldest_first=False):
+                batch.append(B.event("create", m))
+                msgs.append(m)
+                oldest = m.created_at.isoformat()
+                if len(batch) >= 100:
+                    self.store(batch, msgs)
+                    count += len(batch)
+                    batch, msgs = [], []
+            if batch:
+                self.store(batch, msgs)
+                count += len(batch)
+        except discord.HTTPException as e:
+            discord_reads.finish(job["id"], {"error": str(e), "count": count})
+            return
+        discord_reads.finish(job["id"], {"count": count, "oldest": oldest})
+
+    # ---- gateway events -------------------------------------------------
+
+    async def on_ready(self):
+        names = ", ".join(g.name for g in self.guilds if B.covers(g.id)) or "none of discord.bot.guilds"
+        log(f"connected as {self.user} ({self.user.id}); recording {names}")
+        if not self.tasks_started:
+            self.tasks_started = True
+            for coro in (self.loop_heartbeat(), self.loop_threads(), self.loop_reads()):
+                asyncio.create_task(coro)
+        # on_ready also fires after a reconnect that could not resume: catch up.
+        await self.sync()
+
+    async def on_guild_join(self, guild):
+        log(f"added to {guild.name} ({guild.id}); "
+            + ("recording" if B.covers(guild.id) else "not in discord.bot.guilds, ignoring"))
+        if B.covers(guild.id):
+            await self.sync()
+
+    async def on_message(self, m):
+        if m.guild and B.covers(m.guild.id):
+            self.store([B.event("create", m)], [m])
+
+    async def on_raw_message_edit(self, p):
+        if not B.covers(p.guild_id):
+            return
+        m = getattr(p, "message", None)
+        if m is not None:
+            self.store([B.event("update", m)])
+        elif "content" in p.data:
+            self.store([{"type": "update", "id": str(p.message_id), "channel_id": str(p.channel_id),
+                         "guild_id": str(p.guild_id), "content": p.data["content"], "via": "bot"}])
+
+    async def on_raw_message_delete(self, p):
+        if B.covers(p.guild_id):
+            self.store([{"type": "delete", "id": str(p.message_id), "channel_id": str(p.channel_id)}])
+
+    async def on_raw_bulk_message_delete(self, p):
+        if B.covers(p.guild_id):
+            self.store([{"type": "delete", "id": str(i), "channel_id": str(p.channel_id)}
+                        for i in p.message_ids])
+
+    async def on_scheduled_event_create(self, e):
+        self.scheduled(e)
+
+    async def on_scheduled_event_update(self, before, after):
+        self.scheduled(after)
+
+    async def on_scheduled_event_delete(self, e):
+        self.scheduled(e, deleted=True)
+
+
+def main():
+    token = config.secret("discord.bot_token")
+    if not token:
+        raise SystemExit("discord.bot_token is not stored: herald secret request discord.bot_token")
+    if not B.settings()["guilds"]:
+        raise SystemExit("discord.bot.guilds lists no servers to record")
+    try:
+        HeraldBot().run(token)
+    except discord.PrivilegedIntentsRequired:
+        raise SystemExit("turn on Message Content Intent on the Bot page of the Developer Portal")
+    except discord.LoginFailure:
+        raise SystemExit("Discord rejected discord.bot_token")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,14 +1,15 @@
 {
   "name": "discord",
-  "description": "Discord messages from the servers and DMs your own client can see, forwarded live by a Vencord plugin, with selected club channels read for events and opportunities.",
-  "version": "0.1.0",
+  "description": "Discord messages from the servers and DMs your own client can see, forwarded live by a Vencord plugin, and every message in servers that invite Herald as a read-only bot, with selected club channels read for events and opportunities.",
+  "version": "0.2.0",
   "provides_capabilities": [
     {
       "key": "discord",
       "title": "Discord",
       "summary": "Live messages from the servers and DMs your own Discord client can see.",
       "secrets": [
-        "discord.webhook_token"
+        "discord.webhook_token",
+        "discord.bot_token"
       ],
       "setup_hint": "See README.md in the extension."
     }
@@ -49,12 +50,26 @@
       "key": "discord.after_events_collect",
       "required": false,
       "prompt": "A collector to run when new events are found, such as a calendar publisher"
+    },
+    {
+      "key": "discord.bot_token",
+      "secret": true,
+      "required": false,
+      "prompt": "Optional: the token of a Discord bot that servers invite so Herald can read them through the official API (README.md, Read-only bot)"
+    },
+    {
+      "key": "discord.bot",
+      "type": "object",
+      "required": false,
+      "prompt": "Bot settings: guilds (server ids to record), backfill_days (first catch-up, default 30), attachments (save files, default true), attachments_max_mb (default 25)",
+      "example": "{\"guilds\": [\"123456789012345678\"], \"backfill_days\": 30}"
     }
   ],
   "steps": [
     "Build Vencord with plugin/heraldForward as a user plugin and point Vesktop at it (README.md, Installing the plugin).",
     "In the plugin's settings, set the URL to this machine's webhook address and the token to the one you stored.",
-    "herald ext enable discord, then herald services install and herald services enable."
+    "herald ext enable discord, then herald services install and herald services enable.",
+    "Optional bot: create an application in the Discord Developer Portal, turn on Message Content Intent, store its token as discord.bot_token, list servers in discord.bot.guilds, have a server admin open the invite link (README.md, Read-only bot), then enable herald-discord-bot.service."
   ],
   "commands": {
     "discord": "discord_reads:main"

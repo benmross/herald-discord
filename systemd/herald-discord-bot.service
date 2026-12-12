@@ -1,0 +1,23 @@
+[Unit]
+Description=Herald — read-only Discord bot for servers that invited Herald
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/herald
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=HERALD_ROOT=%h/herald
+Environment=HERALD_HOME=%h/.herald
+ExecStart=%h/herald/venv/bin/python %h/.herald/extensions/discord/bin/herald-discord-bot
+# A missing token or intent exits with its reason in the journal; retry slowly.
+Restart=always
+RestartSec=60
+MemoryMax=600M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
