@@ -147,6 +147,8 @@ keeps covering DMs and every other server; both feeds land in the same rows.
    `https://discord.com/oauth2/authorize?client_id=<application id>&scope=bot&permissions=66560`.
    For private channels, the admin adds the bot's role to them.
 5. `herald services install && systemctl --user enable --now herald-discord-bot`.
+   The unit can be enabled first: it waits for the token, and once connected
+   it sends you the invite link and, after catching up, what it can read.
 
 Health shows as the `discord_bot` collector. `herald discord read` on a channel
 in a bot server is carried out by the bot rather than the client.

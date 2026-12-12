@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
+import time
 import os
 import pathlib
 import shutil
@@ -25,7 +27,7 @@ if _root:
 
 import discord  # noqa: E402
 
-from herald import config, db  # noqa: E402
+from herald import config, db, notify  # noqa: E402
 import discord_bot as B  # noqa: E402
 import discord_ingest  # noqa: E402
 import discord_reads  # noqa: E402
@@ -33,10 +35,29 @@ import discord_reads  # noqa: E402
 HEARTBEAT_S = 600
 THREAD_SWEEP_S = 1800
 READS_POLL_S = 60
+PERMISSIONS = 66560  # View Channels + Read Message History
+TOLD = config.HOME / "run" / "discord-bot-told.json"
 
 
 def log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def tell_once(key: str, title: str, body: str, every_hours: float | None = None) -> None:
+    """Tell the user something about the bot once (or at most every few hours)."""
+    try:
+        told = json.loads(TOLD.read_text())
+    except (OSError, ValueError):
+        told = {}
+    now = dt.datetime.now(dt.timezone.utc)
+    last = told.get(key)
+    if last and (every_hours is None
+                 or now - dt.datetime.fromisoformat(last) < dt.timedelta(hours=every_hours)):
+        return
+    if notify.tell(title, body) != "nowhere":
+        told[key] = now.isoformat()
+        TOLD.parent.mkdir(parents=True, exist_ok=True)
+        TOLD.write_text(json.dumps(told))
 
 
 class HeraldBot(discord.Client):
@@ -52,6 +73,7 @@ class HeraldBot(discord.Client):
         self.catchup_lock = asyncio.Lock()
         self.errors: list[str] = []
         self.tasks_started = False
+        self.synced: set[int] = set()
 
     # ---- storing --------------------------------------------------------
 
@@ -199,6 +221,8 @@ class HeraldBot(discord.Client):
                     self.inventory(guild)
                     await self.events(guild)
                 await self.catch_up(guild, threads_only)
+                if not threads_only:
+                    self.synced.add(guild.id)
             self.heartbeat()
 
     def heartbeat(self) -> None:
@@ -206,6 +230,23 @@ class HeraldBot(discord.Client):
         missing = set(B.settings()["guilds"]) - {str(g.id) for g in covered}
         cov = {"guilds": {str(g.id): g.name for g in covered},
                "not_joined": sorted(missing), "channels": len(self.cur)}
+        if missing:
+            url = (f"https://discord.com/oauth2/authorize?client_id={self.user.id}"
+                   f"&scope=bot&permissions={PERMISSIONS}")
+            tell_once("invite", "Herald's Discord bot is connected",
+                      f"It is waiting to be added to {len(missing)} server(s). Send an admin this "
+                      f"invite link; it asks only to view channels and read history:\n{url}\n"
+                      "For private channels, the admin also adds the bot's role to them.",
+                      every_hours=24)
+        for g in covered:
+            if g.id not in self.synced:
+                continue
+            readable = sum(self.readable(g, c) for c in g.channels
+                           if not isinstance(c, discord.CategoryChannel))
+            tell_once(f"joined:{g.id}", f"Herald's bot is recording {g.name}",
+                      f"It can read {readable} channels there and has caught up the last "
+                      f"{B.settings()['backfill_days']} days. Private channels it cannot see "
+                      "need its role added by an admin.")
         partial = bool(self.errors or missing)
         why = "; ".join(self.errors[:5] + [f"not in guild {g}" for g in sorted(missing)]) or None
         with db.session() as con:
@@ -311,11 +352,14 @@ class HeraldBot(discord.Client):
 
 
 def main():
+    # Wait rather than fail, so the unit can be enabled before the token exists.
+    waiting = False
+    while not (config.secret("discord.bot_token") and B.settings()["guilds"]):
+        if not waiting:
+            log("waiting for discord.bot_token and discord.bot.guilds")
+            waiting = True
+        time.sleep(60)
     token = config.secret("discord.bot_token")
-    if not token:
-        raise SystemExit("discord.bot_token is not stored: herald secret request discord.bot_token")
-    if not B.settings()["guilds"]:
-        raise SystemExit("discord.bot.guilds lists no servers to record")
     try:
         HeraldBot().run(token)
     except discord.PrivilegedIntentsRequired:
